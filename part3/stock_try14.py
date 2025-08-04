@@ -210,7 +210,7 @@ class TSMCandlestickAnalyzer:
         closes = data['Close']
 
         ax.clear()
-        width = 0.5
+        width = 0.2
 
         for i, (open_price, high, low, close) in enumerate(zip(opens, highs, lows, closes)):
             color = 'red' if close >= open_price else 'green'
