@@ -1,0 +1,265 @@
+import matplotlib
+matplotlib.use("TkAgg")
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+from datetime import datetime, timedelta
+import warnings
+import matplotlib.ticker as mticker
+
+warnings.filterwarnings('ignore')
+
+plt.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'Arial Unicode MS', 'SimHei']
+plt.rcParams['axes.unicode_minus'] = False
+
+
+class TSMCandlestickAnalyzer:
+    def __init__(self):
+        self.ticker = "2330.TW"
+        self.data = None
+        self.load_data()
+
+    def load_data(self):
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=365 * 20)
+        print("正在載入台積電股票數據...")
+        tsm = yf.Ticker(self.ticker)
+        self.data = tsm.history(start=start_date, end=end_date)
+
+        if self.data.index.tz is None:
+            self.data.index = self.data.index.tz_localize('Asia/Taipei')
+        print(f"成功載入 {len(self.data)} 天的數據")
+
+    def get_pattern_data(self, start_date, days):
+        start_date = pd.to_datetime(start_date)
+        if start_date.tz is None:
+            start_date = start_date.tz_localize('Asia/Taipei')
+
+        available_dates = self.data.index
+        if available_dates.tz is None:
+            available_dates = available_dates.tz_localize('Asia/Taipei')
+
+        valid_dates = available_dates[available_dates >= start_date]
+        if len(valid_dates) == 0:
+            print(f"找不到 {start_date} 之後的交易日")
+            return None
+
+        closest_date = valid_dates[0]
+        pattern_data = self.data.loc[closest_date:].head(days)
+
+        if len(pattern_data) < days:
+            print(f"只找到 {len(pattern_data)} 天的數據")
+        return pattern_data
+
+    def calculate_pct_differences(self, pattern_data):
+        closes = pattern_data['Close'].values
+        pct_diffs = []
+        for i in range(1, len(closes)):
+            pct = (closes[i] - closes[i-1]) / closes[i-1]
+            pct_diffs.append(pct)
+        return np.array(pct_diffs)
+
+    def normalize_pattern(self, pattern_data):
+        opens = pattern_data['Open'].values
+        highs = pattern_data['High'].values
+        lows = pattern_data['Low'].values
+        closes = pattern_data['Close'].values
+
+        upper_shadows = (highs - np.maximum(opens, closes))
+        lower_shadows = (np.minimum(opens, closes) - lows)
+        bodies = (closes - opens)
+
+        return np.stack([upper_shadows, lower_shadows, bodies])
+
+    def calculate_color_mismatch_penalty(self, target_pattern, current_pattern):
+        target_body = (target_pattern['Close'].values - target_pattern['Open'].values)
+        current_body = (current_pattern['Close'].values - current_pattern['Open'].values)
+
+        mismatch = np.sum(np.sign(target_body) != np.sign(current_body))
+        penalty = mismatch / len(target_body)
+        return penalty
+
+    def find_similar_patterns(self, target_date, days, similarity_min=0, similarity_max=100):
+        target_pattern = self.get_pattern_data(target_date, days)
+        if target_pattern is None:
+            return []
+
+        target_pct_diff = self.calculate_pct_differences(target_pattern)
+        target_norm = self.normalize_pattern(target_pattern)
+
+        all_results = []
+        target_date_tz = pd.to_datetime(target_date).tz_localize('Asia/Taipei')
+
+        # 先跑一遍，把所有 raw score 記下來
+        trend_raw_scores = []
+        shape_raw_scores = []
+        color_penalties = []
+
+        for i in range(len(self.data) - days + 1):
+            current_pattern = self.data.iloc[i:i + days]
+            current_start_date = current_pattern.index[0]
+
+            if abs((current_start_date - target_date_tz).days) < days:
+                continue
+
+            current_pct_diff = self.calculate_pct_differences(current_pattern)
+            if len(current_pct_diff) != len(target_pct_diff):
+                continue
+
+            current_norm = self.normalize_pattern(current_pattern)
+
+            trend_score_raw = np.linalg.norm(abs(target_pct_diff - current_pct_diff))
+            shape_score_raw = sum(np.linalg.norm(abs(target_norm[i] - current_norm[i])) for i in range(3))
+            color_penalty = self.calculate_color_mismatch_penalty(target_pattern, current_pattern)
+
+            all_results.append({
+                'date': current_start_date,
+                'data': current_pattern,
+                'trend_raw': trend_score_raw,
+                'shape_raw': shape_score_raw,
+                'color_penalty': color_penalty
+            })
+
+            trend_raw_scores.append(trend_score_raw)
+            shape_raw_scores.append(shape_score_raw)
+            color_penalties.append(color_penalty)
+
+        # 計算 mean 和 std
+        trend_mean = np.mean(trend_raw_scores)
+        trend_std = np.std(trend_raw_scores) + 1e-8  # 避免除以 0
+
+        shape_mean = np.mean(shape_raw_scores)
+        shape_std = np.std(shape_raw_scores) + 1e-8
+
+        # 重新計算正規化後的總分
+        for item in all_results:
+            trend_norm = ((item['trend_raw'] - trend_mean) / trend_std)
+            shape_norm = ((item['shape_raw'] - shape_mean) / shape_std)
+
+            total_score = trend_norm * 0.2 + shape_norm * 0.7 + item['color_penalty'] * 10.0
+
+            item['trend'] = trend_norm
+            item['shape'] = shape_norm
+            item['total'] = total_score
+
+        # 分數越小越相似
+        all_results.sort(key=lambda x: x['total'])
+        best_score = all_results[0]['total'] if all_results else 0.0
+
+        for item in all_results:
+            diff_ratio = abs((item['total'] - best_score) / (abs(best_score) + 1e-8))
+            item['similarity'] = max(0, 100 - diff_ratio * 100)
+            print(item['similarity'], best_score, diff_ratio, item['trend'], item['shape'], item['total'], item['color_penalty'])
+
+        filtered = [x for x in all_results if similarity_min <= x['similarity'] <= similarity_max]
+        return filtered
+
+    def plot_candlestick(self, data, title, ax):
+        dates = data.index
+        opens = data['Open']
+        highs = data['High']
+        lows = data['Low']
+        closes = data['Close']
+
+        ax.clear()
+        width = 0.5
+
+        for i, (open_price, high, low, close) in enumerate(zip(opens, highs, lows, closes)):
+            color = 'red' if close >= open_price else 'green'
+            ax.plot([i, i], [low, high], color='black', linewidth=1)
+            height = abs(close - open_price)
+            bottom = min(open_price, close)
+            rect = Rectangle((i - width / 2, bottom), width, height,
+                             facecolor=color, edgecolor='black', alpha=0.8)
+            ax.add_patch(rect)
+
+            # 計算差值
+            diff = abs(close - open_price)
+            # 漲棒顯示在高點上方，跌棒顯示在低點下方
+            if close >= open_price:
+                y_pos = high + (high * 0.005)  # 稍微留一點空間
+                va = 'bottom'
+            else:
+                y_pos = low - (low * 0.005)
+                va = 'top'
+
+            ax.text(i, y_pos, f"{diff:.2f}", ha='center', va=va, fontsize=8, color='blue')
+
+        ax.set_xlim(-0.5, len(dates) - 0.5)
+        ax.set_xticks(range(len(dates)))
+        ax.set_xticklabels([d.strftime('%Y-%m-%d') for d in dates], rotation=45, fontsize=8)
+        ax.set_title(title, fontsize=10)
+        ax.grid(True, alpha=0.3)
+        ax.yaxis.set_major_locator(mticker.MultipleLocator(10))
+
+    def analyze_and_plot(self, target_date, days, similarity_min=0, similarity_max=100):
+        print(f"分析 {target_date} 開始的 {days} 天蠟燭圖...")
+
+        target_pattern = self.get_pattern_data(target_date, days)
+        if target_pattern is None:
+            return
+
+        similar_patterns = self.find_similar_patterns(target_date, days, similarity_min, similarity_max)
+        if not similar_patterns:
+            print("沒有找到符合條件的相似模式")
+            return
+
+        print("\n相似模式列表:")
+        for i, pattern in enumerate(similar_patterns):
+            print(f"{i + 1}. {pattern['date'].strftime('%Y-%m-%d')} | 趨勢: {pattern['trend']:.4f} | 形狀: {pattern['shape']:.4f} | 顏色懲罰: {pattern['color_penalty']:.2f} | 綜合: {pattern['total']:.4f} | 相似度: {pattern['similarity']:.2f}%")
+
+        page_size = 2
+        total_pages = (len(similar_patterns) + page_size - 1) // page_size
+        current_page = 0
+
+        while current_page < total_pages:
+            start = current_page * page_size
+            end = start + page_size
+            current_patterns = similar_patterns[start:end]
+
+            fig_rows = len(current_patterns) + 1
+            fig, axes = plt.subplots(fig_rows, 1, figsize=(12, 3.5 * fig_rows))
+
+            if fig_rows == 1:
+                axes = [axes]
+
+            self.plot_candlestick(target_pattern, f"目標模式 - {target_date}", axes[0])
+
+            for i, pattern in enumerate(current_patterns):
+                self.plot_candlestick(
+                    pattern['data'],
+                    f"相似模式 {start + i + 1} - {pattern['date'].strftime('%Y-%m-%d')} (總分: {pattern['total']:.4f}, 相似度: {pattern['similarity']:.2f}%)",
+                    axes[i + 1]
+                )
+
+            plt.tight_layout()
+            plt.subplots_adjust(hspace=0.6, bottom=0.08)
+            plt.show()
+
+            current_page += 1
+            if current_page < total_pages:
+                input(f"\n按 Enter 繼續顯示第 {current_page + 1}/{total_pages} 頁...")
+
+
+if __name__ == "__main__":
+    analyzer = TSMCandlestickAnalyzer()
+    if analyzer.data is not None:
+        while True:
+            try:
+                year = int(input("年份: "))
+                month = int(input("月份: "))
+                day = int(input("日期: "))
+                days = int(input("分析天數: "))
+                sim_min = int(input("最小相似度 (%): "))
+                sim_max = int(input("最大相似度 (%): "))
+                target_date = f"{year}-{month:02d}-{day:02d}"
+
+                analyzer.analyze_and_plot(target_date, days, sim_min, sim_max)
+
+                if input("繼續分析？(y/n): ").lower() != 'y':
+                    break
+            except Exception as e:
+                print(f"發生錯誤: {e}")
+                break
