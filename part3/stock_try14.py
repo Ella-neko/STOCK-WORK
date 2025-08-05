@@ -121,7 +121,8 @@ class TSMCandlestickAnalyzer:
             current_norm = self.normalize_pattern(current_pattern)
 
             trend_score_raw = np.linalg.norm(target_pct_diff - current_pct_diff)
-            shape_score_raw = np.linalg.norm(target_norm - current_norm,axis=0).mean()
+            day_shape_scores_raw = np.linalg.norm(target_norm - current_norm,axis=0)
+            shape_score_raw = day_shape_scores_raw.mean()
             color_penalty = self.calculate_color_mismatch_penalty(target_pattern, current_pattern)
 
             all_results.append({
@@ -129,6 +130,7 @@ class TSMCandlestickAnalyzer:
                 'data': current_pattern,
                 'trend_raw': trend_score_raw,
                 'shape_raw': shape_score_raw,
+                'day_shape_scores_raw': day_shape_scores_raw,
                 'color_penalty': color_penalty
             })
 
@@ -148,11 +150,13 @@ class TSMCandlestickAnalyzer:
         for item in all_results:
             trend_norm = ((item['trend_raw'] - trend_mean) / trend_std)
             shape_norm = ((item['shape_raw'] - shape_mean) / shape_std)
+            day_shape_scores_norm = ((item['day_shape_scores_raw'] - shape_mean) / shape_std)
 
             total_score = trend_norm * 1.0 + shape_norm * 1.0 + item['color_penalty'] * 10.0
 
             item['trend'] = trend_norm
             item['shape'] = shape_norm
+            item['day_shape_scores'] = day_shape_scores_norm
             item['total'] = total_score
 
         # 分數越小越相似
