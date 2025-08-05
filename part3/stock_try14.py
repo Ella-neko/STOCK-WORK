@@ -82,6 +82,15 @@ class TSMCandlestickAnalyzer:
         penalty = mismatch / len(target_body)
         return penalty
 
+    def compute_similarity(self, total_score, best_score, score_scale):
+        """根據分數與最佳分數之間的距離，用向量夾角計算相似度（百分比）"""
+        angle_scale = np.pi / (score_scale * 2)
+        vec_score = np.array([np.cos(total_score * angle_scale), np.sin(total_score * angle_scale)])
+        vec_best = np.array([np.cos(best_score * angle_scale), np.sin(best_score * angle_scale)])
+        dot_product = np.dot(vec_score, vec_best)
+        similarity = (dot_product / (np.linalg.norm(vec_score) * np.linalg.norm(vec_best))) * 100
+        return similarity
+
     def find_similar_patterns(self, target_date, days, similarity_min=0, similarity_max=100):
         target_pattern = self.get_pattern_data(target_date, days)
         if target_pattern is None:
@@ -161,12 +170,7 @@ class TSMCandlestickAnalyzer:
                 item['similarity'] = 0
                 continue
 
-            vec_total = np.array(
-                [np.cos(item['total'] * np.pi / (score_scale * 2)), np.sin(item['total'] * np.pi / (score_scale * 2))])
-            vec_best = np.array(
-                [np.cos(best_score * np.pi / (score_scale * 2)), np.sin(best_score * np.pi / (score_scale * 2))])
-            dot_product = np.dot(vec_total, vec_best)
-            item['similarity'] = (dot_product / (np.linalg.norm(vec_total) * np.linalg.norm(vec_best))) * 100
+            item['similarity'] = self.compute_similarity(item['total'], best_score, score_scale)
 
             # diff_ratio = abs((item['total'] - best_score) / (abs(best_score) + 1e-8))
             # print(item['similarity'], diff_ratio, item['trend'], item['shape'], item['total'], item['color_penalty'])
@@ -210,7 +214,7 @@ class TSMCandlestickAnalyzer:
         closes = data['Close']
 
         ax.clear()
-        width = 0.2
+        width = 0.5
 
         for i, (open_price, high, low, close) in enumerate(zip(opens, highs, lows, closes)):
             color = 'red' if close >= open_price else 'green'
