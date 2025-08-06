@@ -1,3 +1,5 @@
+import traceback
+
 import matplotlib
 
 matplotlib.use("TkAgg")
@@ -83,15 +85,18 @@ class TSMCandlestickAnalyzer:
         return penalty
 
     def compute_similarity(self, total_score, best_score, score_scale):
+        if abs(total_score - best_score) > score_scale:
+            return 0
+
         """根據分數與最佳分數之間的距離，用向量夾角計算相似度（百分比）"""
         angle_scale = np.pi / (score_scale * 2)
         vec_score = np.array([np.cos(total_score * angle_scale), np.sin(total_score * angle_scale)])
         vec_best = np.array([np.cos(best_score * angle_scale), np.sin(best_score * angle_scale)])
         dot_product = np.dot(vec_score, vec_best)
         similarity = (dot_product / (np.linalg.norm(vec_score) * np.linalg.norm(vec_best))) * 100
-        return similarity
+        return similarity.item()
 
-    def find_similar_patterns(self, target_date, days, similarity_min=0, similarity_max=100):
+    def find_similar_patterns(self, target_date, days, similarity_min, similarity_max, day_mins):
         target_pattern = self.get_pattern_data(target_date, days)
         if target_pattern is None:
             return []
@@ -121,7 +126,7 @@ class TSMCandlestickAnalyzer:
             current_norm = self.normalize_pattern(current_pattern)
 
             trend_score_raw = np.linalg.norm(target_pct_diff - current_pct_diff)
-            day_shape_scores_raw = np.linalg.norm(target_norm - current_norm,axis=0)
+            day_shape_scores_raw = np.linalg.norm(target_norm - current_norm, axis=0)
             shape_score_raw = day_shape_scores_raw.mean()
             color_penalty = self.calculate_color_mismatch_penalty(target_pattern, current_pattern)
 
@@ -137,7 +142,6 @@ class TSMCandlestickAnalyzer:
             trend_raw_scores.append(trend_score_raw)
             shape_raw_scores.append(shape_score_raw)
             color_penalties.append(color_penalty)
-
 
         # 計算 mean 和 std
         trend_mean = np.mean(trend_raw_scores)
@@ -163,23 +167,26 @@ class TSMCandlestickAnalyzer:
         all_results.sort(key=lambda x: x['total'])
         # best_score = all_results[0]['total'] if all_results else 0.0
 
+        best_score_per_single_bar = (-shape_mean / shape_std) * 1.0
+
         best_score = (-trend_mean / trend_std) * 1.0 + (-shape_mean / shape_std) * 1.0
         total_score_std = np.std([x['total'] for x in all_results]) + 1e-8
+        day_shape_score_scale = shape_std * 10
         score_scale = total_score_std * 5
         print('best_score:', best_score, 'score_scale:', score_scale, 'trend_mean:', trend_mean, 'trend_std:',
               trend_std, 'shape_mean:', shape_mean, 'shape_std:', shape_std, 'total_score_std:', total_score_std)
 
         for item in all_results:
-            if abs(item['total'] - best_score) > score_scale:
-                item['similarity'] = 0
-                continue
-
             item['similarity'] = self.compute_similarity(item['total'], best_score, score_scale)
+            item['day_shape_similarity'] = [self.compute_similarity(x, best_score_per_single_bar, day_shape_score_scale)
+                                            for x in item['day_shape_scores']]
 
             # diff_ratio = abs((item['total'] - best_score) / (abs(best_score) + 1e-8))
             # print(item['similarity'], diff_ratio, item['trend'], item['shape'], item['total'], item['color_penalty'])
 
         filtered = [x for x in all_results if similarity_min <= x['similarity'] <= similarity_max]
+        filtered = [x for x in filtered if all(
+            (day_similarity >= day_min for day_similarity, day_min in zip(x['day_shape_similarity'], day_mins)))]
         filtered.sort(key=lambda x: x['similarity'], reverse=True)
 
         import matplotlib.pyplot as plt
@@ -269,14 +276,17 @@ class TSMCandlestickAnalyzer:
 
         ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
 
-    def analyze_and_plot(self, target_date, days, similarity_min=0, similarity_max=100):
+    def analyze_and_plot(self, target_date, days, similarity_min=0, similarity_max=100, day_mins=None):
+        if day_mins is None:
+            day_mins = [0] * days
+
         print(f"分析 {target_date} 開始的 {days} 天蠟燭圖...")
 
         target_pattern = self.get_pattern_data(target_date, days)
         if target_pattern is None:
             return
 
-        similar_patterns = self.find_similar_patterns(target_date, days, similarity_min, similarity_max)
+        similar_patterns = self.find_similar_patterns(target_date, days, similarity_min, similarity_max, day_mins)
         if not similar_patterns:
             print("沒有找到符合條件的相似模式")
             return
@@ -284,7 +294,7 @@ class TSMCandlestickAnalyzer:
         print("\n相似模式列表:")
         for i, pattern in enumerate(similar_patterns):
             print(
-                f"{i + 1}. {pattern['date'].strftime('%Y-%m-%d')} | 趨勢: {pattern['trend']:.4f} | 形狀: {pattern['shape']:.4f} | 顏色懲罰: {pattern['color_penalty']:.2f} | 綜合: {pattern['total']:.4f} | 相似度: {pattern['similarity']:.2f}%")
+                f"{i + 1}. {pattern['date'].strftime('%Y-%m-%d')} | 趨勢: {pattern['trend']:.4f} | 形狀: {pattern['shape']:.4f} | 顏色懲罰: {pattern['color_penalty']:.2f} | 綜合: {pattern['total']:.4f} | 相似度: {pattern['similarity']:.2f}% | {', '.join(f'{x:.2f}' for x in pattern['day_shape_similarity'])}")
 
         page_size = 2
         total_pages = (len(similar_patterns) + page_size - 1) // page_size
@@ -332,10 +342,15 @@ if __name__ == "__main__":
                 sim_max = int(input("最大相似度 (%): "))
                 target_date = f"{year}-{month:02d}-{day:02d}"
 
-                analyzer.analyze_and_plot(target_date, days, sim_min, sim_max)
+                day_mins = []
+                for i in range(days):
+                    day_mins.append(int(input(f"請輸入第{i + 1}天的相似度: ")))
+
+                analyzer.analyze_and_plot(target_date, days, sim_min, sim_max, day_mins)
 
                 if input("繼續分析？(y/n): ").lower() != 'y':
                     break
             except Exception as e:
                 print(f"發生錯誤: {e}")
+                traceback.print_exc()
                 break
