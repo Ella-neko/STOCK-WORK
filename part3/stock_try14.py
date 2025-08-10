@@ -22,13 +22,22 @@ plt.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'Arial Unicode MS', 'Si
 plt.rcParams['axes.unicode_minus'] = False
 
 
+class Config(NamedTuple):
+    target_date: str
+    sim_min: int
+    sim_max: int
+    days: int
+    shape_diffs: list[int]
+    volume_diffs: list[int]
+    body_shape_coff: float
+    enable_volume: bool
+
+
 class TSMCandlestickAnalyzer:
-    def __init__(self, body_shape_coff=0.8, enable_volume=True):
+    def __init__(self):
         self.ticker = "2330.TW"
         self.data = None
         self.load_data()
-        self.body_shape_coff = body_shape_coff
-        self.enable_volume = enable_volume
 
     def load_data(self):
         end_date = datetime.now()
@@ -70,7 +79,7 @@ class TSMCandlestickAnalyzer:
             pct_diffs.append(pct)
         return np.array(pct_diffs)
 
-    def normalize_pattern(self, pattern_data):
+    def normalize_pattern(self, pattern_data, body_shape_coff: float):
         opens = pattern_data['Open'].values
         highs = pattern_data['High'].values
         lows = pattern_data['Low'].values
@@ -108,17 +117,20 @@ class TSMCandlestickAnalyzer:
         similarity = (dot_product / (np.linalg.norm(vec_score) * np.linalg.norm(vec_best))) * 100
         return similarity.item()
 
-    def find_similar_patterns(self, target_date, days, similarity_min, similarity_max, day_mins):
-        target_pattern = self.get_pattern_data(target_date, days)
+    def find_similar_patterns(self, config: Config):
+        similarity_min = config.sim_min
+        similarity_max = config.sim_max
+
+        target_pattern = self.get_pattern_data(config.target_date, config.days)
         if target_pattern is None:
             return []
 
         target_pct_diff = self.calculate_pct_differences(target_pattern)
-        target_norm = self.normalize_pattern(target_pattern)
+        target_norm = self.normalize_pattern(target_pattern, config.body_shape_coff)
         target_volume = self.collect_volume_data(target_pattern)
 
         all_results = []
-        target_date_tz = pd.to_datetime(target_date).tz_localize('Asia/Taipei')
+        target_date_tz = pd.to_datetime(config.target_date).tz_localize('Asia/Taipei')
 
         # 先跑一遍，把所有 raw score 記下來
         trend_raw_scores = []
@@ -126,18 +138,18 @@ class TSMCandlestickAnalyzer:
         volume_raw_scores = []
         color_penalties = []
 
-        for i in range(len(self.data) - days + 1):
-            current_pattern = self.data.iloc[i:i + days]
+        for i in range(len(self.data) - config.days + 1):
+            current_pattern = self.data.iloc[i:i + config.days]
             current_start_date = current_pattern.index[0]
 
-            if abs((current_start_date - target_date_tz).days) < days:
+            if abs((current_start_date - target_date_tz).days) < config.days:
                 continue
 
             current_pct_diff = self.calculate_pct_differences(current_pattern)
             if len(current_pct_diff) != len(target_pct_diff):
                 continue
 
-            current_norm = self.normalize_pattern(current_pattern)
+            current_norm = self.normalize_pattern(current_pattern, config.body_shape_coff)
             current_volume = self.collect_volume_data(current_pattern)
 
             trend_score_raw = np.linalg.norm(target_pct_diff - current_pct_diff)
@@ -210,7 +222,8 @@ class TSMCandlestickAnalyzer:
 
         filtered = [x for x in all_results if similarity_min <= x['similarity'] <= similarity_max]
         filtered = [x for x in filtered if all(
-            (day_similarity >= day_min for day_similarity, day_min in zip(x['day_shape_similarity'], day_mins)))]
+            (day_similarity >= day_min for day_similarity, day_min in
+             zip(x['day_shape_similarity'], config.shape_diffs)))]
         filtered.sort(key=lambda x: x['similarity'], reverse=True)
 
         import matplotlib.pyplot as plt
@@ -306,17 +319,14 @@ class TSMCandlestickAnalyzer:
 
         ax.yaxis.set_major_formatter(mticker.ScalarFormatter())
 
-    def analyze_and_plot(self, target_date, days, similarity_min=0, similarity_max=100, day_mins=None):
-        if day_mins is None:
-            day_mins = [0] * days
+    def analyze_and_plot(self, config: Config):
+        print(f"分析 {config.target_date} 開始的 {config.days} 天蠟燭圖...")
 
-        print(f"分析 {target_date} 開始的 {days} 天蠟燭圖...")
-
-        target_pattern = self.get_pattern_data(target_date, days)
+        target_pattern = self.get_pattern_data(config.target_date, config.days)
         if target_pattern is None:
             return
 
-        similar_patterns = self.find_similar_patterns(target_date, days, similarity_min, similarity_max, day_mins)
+        similar_patterns = self.find_similar_patterns(config)
         if not similar_patterns:
             print("沒有找到符合條件的相似模式")
             return
@@ -341,7 +351,7 @@ class TSMCandlestickAnalyzer:
             if fig_rows == 1:
                 axes = [axes]
 
-            self.plot_candlestick(target_pattern, f"目標模式 - {target_date}", axes[0])
+            self.plot_candlestick(target_pattern, f"目標模式 - {config.target_date}", axes[0])
 
             for i, pattern in enumerate(current_patterns):
                 self.plot_candlestick(
@@ -359,15 +369,6 @@ class TSMCandlestickAnalyzer:
                 input(f"\n按 Enter 繼續顯示第 {current_page + 1}/{total_pages} 頁...")
 
 
-class Config(NamedTuple):
-    target_date: str
-    sim_min: int
-    sim_max: int
-    days: int
-    shape_diffs: list[int]
-    volume_diffs: list[int]
-
-
 def parse_config(raw_config: dict[str, Any]) -> Config:
     year = int(raw_config['year'])
     month = int(raw_config['month'])
@@ -377,8 +378,14 @@ def parse_config(raw_config: dict[str, Any]) -> Config:
     sim_min = int(raw_config['similarity_min'])
     sim_max = int(raw_config['similarity_max'])
 
+    body_shape_coff = float(raw_config['body_shape_coff'])
+    enable_volume = raw_config['enable_volume'].lower() in {'yes', 'ok', '1'}
+
     if not (100 >= sim_max > sim_min >= 0):
         raise ValueError(f"sim_max or sim_min out of range: {sim_min=}, {sim_max=}")
+
+    if not 0 <= body_shape_coff <= 1:
+        raise ValueError(f'body_shape_coff should in range [0, 1]. got {body_shape_coff=}')
 
     day_settings = raw_config['day_settings']
 
@@ -408,7 +415,9 @@ def parse_config(raw_config: dict[str, Any]) -> Config:
         sim_max=sim_max,
         days=days,
         shape_diffs=shape_diffs,
-        volume_diffs=volume_diffs
+        volume_diffs=volume_diffs,
+        enable_volume=enable_volume,
+        body_shape_coff=body_shape_coff
     )
 
 
@@ -430,8 +439,7 @@ def main():
 
             config = parse_config(raw_config)
 
-            analyzer.analyze_and_plot(config.target_date, config.days, config.sim_min, config.sim_max,
-                                      day_mins=config.shape_diffs)
+            analyzer.analyze_and_plot(config)
 
         except Exception as e:
             print(f"發生錯誤: {e}")
