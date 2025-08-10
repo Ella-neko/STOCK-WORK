@@ -1,6 +1,10 @@
+import argparse
 import traceback
+from pathlib import Path
+from typing import Any, NamedTuple
 
 import matplotlib
+import yaml
 
 matplotlib.use("TkAgg")
 import yfinance as yf
@@ -19,10 +23,12 @@ plt.rcParams['axes.unicode_minus'] = False
 
 
 class TSMCandlestickAnalyzer:
-    def __init__(self):
+    def __init__(self, body_shape_coff=0.8, enable_volume=True):
         self.ticker = "2330.TW"
         self.data = None
         self.load_data()
+        self.body_shape_coff = body_shape_coff
+        self.enable_volume = enable_volume
 
     def load_data(self):
         end_date = datetime.now()
@@ -74,7 +80,9 @@ class TSMCandlestickAnalyzer:
         lower_shadows = (np.minimum(opens, closes) - lows)
         bodies = (closes - opens)
 
-        return np.stack([upper_shadows, lower_shadows, bodies])
+        shadow_coff = 1 - self.body_shape_coff
+
+        return np.stack([upper_shadows * shadow_coff, lower_shadows * shadow_coff, bodies * self.body_shape_coff])
 
     def calculate_color_mismatch_penalty(self, target_pattern, current_pattern):
         target_body = (target_pattern['Close'].values - target_pattern['Open'].values)
@@ -83,6 +91,10 @@ class TSMCandlestickAnalyzer:
         mismatch = np.sum(np.sign(target_body) != np.sign(current_body))
         penalty = mismatch / len(target_body)
         return penalty
+
+    def collect_volume_data(self, pattern_data):
+        volume_data = pattern_data['Volume'].values
+        return volume_data
 
     def compute_similarity(self, total_score, best_score, score_scale):
         if abs(total_score - best_score) > score_scale:
@@ -103,6 +115,7 @@ class TSMCandlestickAnalyzer:
 
         target_pct_diff = self.calculate_pct_differences(target_pattern)
         target_norm = self.normalize_pattern(target_pattern)
+        target_volume = self.collect_volume_data(target_pattern)
 
         all_results = []
         target_date_tz = pd.to_datetime(target_date).tz_localize('Asia/Taipei')
@@ -110,6 +123,7 @@ class TSMCandlestickAnalyzer:
         # 先跑一遍，把所有 raw score 記下來
         trend_raw_scores = []
         shape_raw_scores = []
+        volume_raw_scores = []
         color_penalties = []
 
         for i in range(len(self.data) - days + 1):
@@ -124,10 +138,12 @@ class TSMCandlestickAnalyzer:
                 continue
 
             current_norm = self.normalize_pattern(current_pattern)
+            current_volume = self.collect_volume_data(current_pattern)
 
             trend_score_raw = np.linalg.norm(target_pct_diff - current_pct_diff)
             day_shape_scores_raw = np.linalg.norm(target_norm - current_norm, axis=0)
             shape_score_raw = day_shape_scores_raw.mean()
+            volume_raw = np.linalg.norm(target_volume - current_volume)
             color_penalty = self.calculate_color_mismatch_penalty(target_pattern, current_pattern)
 
             all_results.append({
@@ -135,12 +151,14 @@ class TSMCandlestickAnalyzer:
                 'data': current_pattern,
                 'trend_raw': trend_score_raw,
                 'shape_raw': shape_score_raw,
+                "volume_raw": volume_raw,
                 'day_shape_scores_raw': day_shape_scores_raw,
                 'color_penalty': color_penalty
             })
 
             trend_raw_scores.append(trend_score_raw)
             shape_raw_scores.append(shape_score_raw)
+            volume_raw_scores.append(volume_raw)
             color_penalties.append(color_penalty)
 
         # 計算 mean 和 std
@@ -150,16 +168,22 @@ class TSMCandlestickAnalyzer:
         shape_mean = np.mean(shape_raw_scores)
         shape_std = np.std(shape_raw_scores) + 1e-8
 
+        volume_mean = np.mean(volume_raw_scores)
+        volume_std = np.std(volume_raw_scores) + 1e-8
+
         # 重新計算正規化後的總分
         for item in all_results:
             trend_norm = ((item['trend_raw'] - trend_mean) / trend_std)
             shape_norm = ((item['shape_raw'] - shape_mean) / shape_std)
+            volume_norm = ((item['volume_raw'] - volume_mean) / volume_std)
+
             day_shape_scores_norm = ((item['day_shape_scores_raw'] - shape_mean) / shape_std)
 
-            total_score = trend_norm * 1.0 + shape_norm * 1.0 + item['color_penalty'] * 10.0
+            total_score = trend_norm * 1.0 + shape_norm * 1.0 + volume_norm * 0.5 + item['color_penalty'] * 10.0
 
             item['trend'] = trend_norm
             item['shape'] = shape_norm
+            item['volume'] = volume_norm
             item['day_shape_scores'] = day_shape_scores_norm
             item['total'] = total_score
 
@@ -171,8 +195,8 @@ class TSMCandlestickAnalyzer:
 
         best_score = (-trend_mean / trend_std) * 1.0 + (-shape_mean / shape_std) * 1.0
         total_score_std = np.std([x['total'] for x in all_results]) + 1e-8
-        day_shape_score_scale = shape_std * 10
-        score_scale = total_score_std * 5
+        day_shape_score_scale = shape_std * 8
+        score_scale = total_score_std * 4
         print('best_score:', best_score, 'score_scale:', score_scale, 'trend_mean:', trend_mean, 'trend_std:',
               trend_std, 'shape_mean:', shape_mean, 'shape_std:', shape_std, 'total_score_std:', total_score_std)
 
@@ -223,15 +247,21 @@ class TSMCandlestickAnalyzer:
         highs = data['High']
         lows = data['Low']
         closes = data['Close']
+        volumes = data['Volume']
+
+        max_volumes = volumes.max()
+        min_low = lows.min()
 
         ax.clear()
         width = 0.5
 
-        for i, (open_price, high, low, close) in enumerate(zip(opens, highs, lows, closes)):
+        for i, (open_price, high, low, close, volume) in enumerate(zip(opens, highs, lows, closes, volumes)):
             color = 'red' if close >= open_price else 'green'
 
             # 畫影線
             ax.plot([i, i], [low, high], color='black', linewidth=1)
+
+            ax.plot([i, i], [0, volume / max_volumes * 20 + min_low - 50], color='blue', linewidth=4, alpha=0.4)
 
             # 畫實體
             body_height = abs(close - open_price)
@@ -258,7 +288,7 @@ class TSMCandlestickAnalyzer:
         ax.grid(True, alpha=0.3)
 
         # 找原本的最低最高價
-        y_min = lows.min()
+        y_min = lows.min() - 50
         y_max = highs.max()
 
         # 設定 y 軸上下限固定
@@ -329,28 +359,84 @@ class TSMCandlestickAnalyzer:
                 input(f"\n按 Enter 繼續顯示第 {current_page + 1}/{total_pages} 頁...")
 
 
-if __name__ == "__main__":
+class Config(NamedTuple):
+    target_date: str
+    sim_min: int
+    sim_max: int
+    days: int
+    shape_diffs: list[int]
+    volume_diffs: list[int]
+
+
+def parse_config(raw_config: dict[str, Any]) -> Config:
+    year = int(raw_config['year'])
+    month = int(raw_config['month'])
+    day = int(raw_config['day'])
+    target_date = f"{year}-{month:02d}-{day:02d}"
+
+    sim_min = int(raw_config['similarity_min'])
+    sim_max = int(raw_config['similarity_max'])
+
+    if not (100 >= sim_max > sim_min >= 0):
+        raise ValueError(f"sim_max or sim_min out of range: {sim_min=}, {sim_max=}")
+
+    day_settings = raw_config['day_settings']
+
+    if not isinstance(day_settings, list):
+        raise ValueError("day_setting is not a dictionary.")
+
+    days = len(day_settings)
+    shape_diffs = []
+    volume_diffs = []
+
+    for i, settings in enumerate(day_settings):
+        shape_diff = settings["shape_diff"]
+        volume_diff = settings["volume_diff"]
+
+        if not (0 <= shape_diff <= 100):
+            raise ValueError(f"{i + 1}th shape_diff out of range. {shape_diff=}")
+
+        if not (0 <= volume_diff <= 100):
+            raise ValueError(f"{i + 1}th volume_diff out of range. {volume_diff=}")
+
+        shape_diffs.append(shape_diff)
+        volume_diffs.append(volume_diff)
+
+    return Config(
+        target_date=target_date,
+        sim_min=sim_min,
+        sim_max=sim_max,
+        days=days,
+        shape_diffs=shape_diffs,
+        volume_diffs=volume_diffs
+    )
+
+
+def main():
     analyzer = TSMCandlestickAnalyzer()
     if analyzer.data is not None:
-        while True:
-            try:
-                year = int(input("年份: "))
-                month = int(input("月份: "))
-                day = int(input("日期: "))
-                days = int(input("分析天數: "))
-                sim_min = int(input("最小相似度 (%): "))
-                sim_max = int(input("最大相似度 (%): "))
-                target_date = f"{year}-{month:02d}-{day:02d}"
+        try:
+            parser = argparse.ArgumentParser()
+            parser.add_argument("-c", "--config", type=str, required=True)
 
-                day_mins = []
-                for i in range(days):
-                    day_mins.append(int(input(f"請輸入第{i + 1}天的相似度: ")))
+            args = parser.parse_args()
+            config_path: Path = Path(args.config)
 
-                analyzer.analyze_and_plot(target_date, days, sim_min, sim_max, day_mins)
+            if not config_path.is_file():
+                raise FileNotFoundError(config_path)
 
-                if input("繼續分析？(y/n): ").lower() != 'y':
-                    break
-            except Exception as e:
-                print(f"發生錯誤: {e}")
-                traceback.print_exc()
-                break
+            with config_path.open() as fp:
+                raw_config = yaml.safe_load(fp)
+
+            config = parse_config(raw_config)
+
+            analyzer.analyze_and_plot(config.target_date, config.days, config.sim_min, config.sim_max,
+                                      day_mins=config.shape_diffs)
+
+        except Exception as e:
+            print(f"發生錯誤: {e}")
+            traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()

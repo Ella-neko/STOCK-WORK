@@ -1,0 +1,18 @@
+year: 2024
+month: 5
+day: 14
+
+similarity_min: 0
+similarity_max: 100
+
+day_settings:
+  - shape_diff: 40
+    volume_diff: 10
+  - shape_diff: 40
+    volume_diff: 10
+  - shape_diff: 40
+    volume_diff: 10
+  - shape_diff: 40
+    volume_diff: 10
+  - shape_diff: 40
+    volume_diff: 10
