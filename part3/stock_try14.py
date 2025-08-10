@@ -30,7 +30,12 @@ class Config(NamedTuple):
     shape_diffs: list[int]
     volume_diffs: list[int]
     body_shape_coff: float
-    enable_volume: bool
+    enable_volume_filter: bool
+    enable_color_filter: bool
+    enable_shape_filter: bool
+    trend_coef: float
+    shape_coef: float
+    color_penalty_coef: float
 
 
 class TSMCandlestickAnalyzer:
@@ -89,9 +94,10 @@ class TSMCandlestickAnalyzer:
         lower_shadows = (np.minimum(opens, closes) - lows)
         bodies = (closes - opens)
 
-        shadow_coff = 1 - self.body_shape_coff
+        shadow_coff = 1 - body_shape_coff
 
-        return np.stack([upper_shadows * shadow_coff, lower_shadows * shadow_coff, bodies * self.body_shape_coff])
+        return np.stack([upper_shadows * shadow_coff, lower_shadows * shadow_coff, bodies * body_shape_coff]), np.abs(
+            bodies)
 
     def calculate_color_mismatch_penalty(self, target_pattern, current_pattern):
         target_body = (target_pattern['Close'].values - target_pattern['Open'].values)
@@ -126,8 +132,16 @@ class TSMCandlestickAnalyzer:
             return []
 
         target_pct_diff = self.calculate_pct_differences(target_pattern)
-        target_norm = self.normalize_pattern(target_pattern, config.body_shape_coff)
+        target_norm, target_bodies = self.normalize_pattern(target_pattern, config.body_shape_coff)
         target_volume = self.collect_volume_data(target_pattern)
+
+        volume_diffs = np.array(config.volume_diffs)
+        volume_upper_bounds = target_volume * (volume_diffs / 100 + 1)
+        volume_lower_bounds = target_volume * (-volume_diffs / 100 + 1)
+
+        shape_diff = np.array(config.shape_diffs)
+        shape_upper_bounds = target_bodies * (shape_diff / 100 + 1)
+        shape_lower_bounds = target_bodies * (-shape_diff / 100 + 1)
 
         all_results = []
         target_date_tz = pd.to_datetime(config.target_date).tz_localize('Asia/Taipei')
@@ -135,7 +149,6 @@ class TSMCandlestickAnalyzer:
         # 先跑一遍，把所有 raw score 記下來
         trend_raw_scores = []
         shape_raw_scores = []
-        volume_raw_scores = []
         color_penalties = []
 
         for i in range(len(self.data) - config.days + 1):
@@ -149,13 +162,12 @@ class TSMCandlestickAnalyzer:
             if len(current_pct_diff) != len(target_pct_diff):
                 continue
 
-            current_norm = self.normalize_pattern(current_pattern, config.body_shape_coff)
+            current_norm, current_bodies = self.normalize_pattern(current_pattern, config.body_shape_coff)
             current_volume = self.collect_volume_data(current_pattern)
 
             trend_score_raw = np.linalg.norm(target_pct_diff - current_pct_diff)
             day_shape_scores_raw = np.linalg.norm(target_norm - current_norm, axis=0)
             shape_score_raw = day_shape_scores_raw.mean()
-            volume_raw = np.linalg.norm(target_volume - current_volume)
             color_penalty = self.calculate_color_mismatch_penalty(target_pattern, current_pattern)
 
             all_results.append({
@@ -163,14 +175,14 @@ class TSMCandlestickAnalyzer:
                 'data': current_pattern,
                 'trend_raw': trend_score_raw,
                 'shape_raw': shape_score_raw,
-                "volume_raw": volume_raw,
+                "bodies": current_bodies,
+                "volume": current_volume,
                 'day_shape_scores_raw': day_shape_scores_raw,
                 'color_penalty': color_penalty
             })
 
             trend_raw_scores.append(trend_score_raw)
             shape_raw_scores.append(shape_score_raw)
-            volume_raw_scores.append(volume_raw)
             color_penalties.append(color_penalty)
 
         # 計算 mean 和 std
@@ -180,22 +192,18 @@ class TSMCandlestickAnalyzer:
         shape_mean = np.mean(shape_raw_scores)
         shape_std = np.std(shape_raw_scores) + 1e-8
 
-        volume_mean = np.mean(volume_raw_scores)
-        volume_std = np.std(volume_raw_scores) + 1e-8
-
         # 重新計算正規化後的總分
         for item in all_results:
             trend_norm = ((item['trend_raw'] - trend_mean) / trend_std)
             shape_norm = ((item['shape_raw'] - shape_mean) / shape_std)
-            volume_norm = ((item['volume_raw'] - volume_mean) / volume_std)
 
             day_shape_scores_norm = ((item['day_shape_scores_raw'] - shape_mean) / shape_std)
 
-            total_score = trend_norm * 1.0 + shape_norm * 1.0 + volume_norm * 0.5 + item['color_penalty'] * 10.0
+            total_score = trend_norm * config.trend_coef + shape_norm * config.shape_coef + item[
+                'color_penalty'] * config.color_penalty_coef
 
             item['trend'] = trend_norm
             item['shape'] = shape_norm
-            item['volume'] = volume_norm
             item['day_shape_scores'] = day_shape_scores_norm
             item['total'] = total_score
 
@@ -205,7 +213,7 @@ class TSMCandlestickAnalyzer:
 
         best_score_per_single_bar = (-shape_mean / shape_std) * 1.0
 
-        best_score = (-trend_mean / trend_std) * 1.0 + (-shape_mean / shape_std) * 1.0
+        best_score = (-trend_mean / trend_std) * config.trend_coef + (-shape_mean / shape_std) * config.shape_coef
         total_score_std = np.std([x['total'] for x in all_results]) + 1e-8
         day_shape_score_scale = shape_std * 8
         score_scale = total_score_std * 4
@@ -221,9 +229,18 @@ class TSMCandlestickAnalyzer:
             # print(item['similarity'], diff_ratio, item['trend'], item['shape'], item['total'], item['color_penalty'])
 
         filtered = [x for x in all_results if similarity_min <= x['similarity'] <= similarity_max]
-        filtered = [x for x in filtered if all(
-            (day_similarity >= day_min for day_similarity, day_min in
-             zip(x['day_shape_similarity'], config.shape_diffs)))]
+
+        if config.enable_color_filter:
+            filtered = [x for x in filtered if (
+                (x['color_penalty'] < 1e-8))]
+
+        if config.enable_shape_filter:
+            filtered = [x for x in filtered if (
+                    (x['bodies'] >= shape_lower_bounds).all() and (x['bodies'] <= shape_upper_bounds).all())]
+
+        if config.enable_volume_filter:
+            filtered = [x for x in filtered if (
+                    (x['volume'] >= volume_lower_bounds).all() and (x['volume'] <= volume_upper_bounds).all())]
         filtered.sort(key=lambda x: x['similarity'], reverse=True)
 
         import matplotlib.pyplot as plt
@@ -379,7 +396,13 @@ def parse_config(raw_config: dict[str, Any]) -> Config:
     sim_max = int(raw_config['similarity_max'])
 
     body_shape_coff = float(raw_config['body_shape_coff'])
-    enable_volume = raw_config['enable_volume'].lower() in {'yes', 'ok', '1'}
+    enable_volume_filter = raw_config['enable_volume_filter']
+    enable_color_filter = raw_config['enable_color_filter']
+    enable_shape_filter = raw_config['enable_shape_filter']
+
+    trend_coef = raw_config['trend_coef']
+    shape_coef = raw_config['shape_coef']
+    color_penalty_coef = raw_config['color_penalty_coef']
 
     if not (100 >= sim_max > sim_min >= 0):
         raise ValueError(f"sim_max or sim_min out of range: {sim_min=}, {sim_max=}")
@@ -400,10 +423,10 @@ def parse_config(raw_config: dict[str, Any]) -> Config:
         shape_diff = settings["shape_diff"]
         volume_diff = settings["volume_diff"]
 
-        if not (0 <= shape_diff <= 100):
+        if not (0 <= shape_diff):
             raise ValueError(f"{i + 1}th shape_diff out of range. {shape_diff=}")
 
-        if not (0 <= volume_diff <= 100):
+        if not (0 <= volume_diff):
             raise ValueError(f"{i + 1}th volume_diff out of range. {volume_diff=}")
 
         shape_diffs.append(shape_diff)
@@ -416,7 +439,12 @@ def parse_config(raw_config: dict[str, Any]) -> Config:
         days=days,
         shape_diffs=shape_diffs,
         volume_diffs=volume_diffs,
-        enable_volume=enable_volume,
+        enable_volume_filter=enable_volume_filter,
+        enable_color_filter=enable_color_filter,
+        enable_shape_filter=enable_shape_filter,
+        trend_coef=trend_coef,
+        shape_coef=shape_coef,
+        color_penalty_coef=color_penalty_coef,
         body_shape_coff=body_shape_coff
     )
 

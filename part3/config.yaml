@@ -5,14 +5,23 @@ day: 14
 similarity_min: 0
 similarity_max: 100
 
+body_shape_coff: 0.8
+enable_volume_filter: no
+enable_color_filter: no
+enable_shape_filter: no
+
+trend_coef: 1.0
+shape_coef: 1.0
+color_penalty_coef: 10.0
+
 day_settings:
-  - shape_diff: 40
-    volume_diff: 10
-  - shape_diff: 40
-    volume_diff: 10
-  - shape_diff: 40
-    volume_diff: 10
-  - shape_diff: 40
-    volume_diff: 10
-  - shape_diff: 40
-    volume_diff: 10
+  - shape_diff: 80
+    volume_diff: 80
+  - shape_diff: 80
+    volume_diff: 80
+  - shape_diff: 80
+    volume_diff: 80
+  - shape_diff: 80
+    volume_diff: 80
+  - shape_diff: 80
+    volume_diff: 80
